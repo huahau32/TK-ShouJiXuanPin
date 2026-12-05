@@ -52,8 +52,12 @@ export class SelectionController {
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(buffer);
-    } catch {
-      res.status(404).end();
+    } catch (err) {
+      if (err instanceof BadRequestException) {
+        res.status(400).end();
+      } else {
+        res.status(502).end();
+      }
     }
   }
 
@@ -62,12 +66,26 @@ export class SelectionController {
     return this.selectionService.getBatchProgress(batchId);
   }
 
+  @Get('batches/:batchId/info')
+  async getBatchDetail(@Param('batchId') batchId: string) {
+    return this.selectionService.getBatchDetail(batchId);
+  }
+
+  @Get('batches/:batchId/decision-sync')
+  async getDecisionSync(
+    @Param('batchId') batchId: string,
+    @Query('since') since?: string,
+  ) {
+    return this.selectionService.getDecisionSync(batchId, since ?? null);
+  }
+
   @Get('batches/:batchId/products')
   async getProducts(
     @Param('batchId') batchId: string,
     @Query('page', ParseIntPipe) page: number,
     @Query('pageSize', ParseIntPipe) pageSize: number,
     @Query('decision') decision?: string,
+    @Query('sort') sort?: string,
   ) {
     if (page < 1) {
       throw new BadRequestException('page 必须大于等于 1');
@@ -78,7 +96,8 @@ export class SelectionController {
     const filterDecision = decision && VALID_DECISIONS.includes(decision as DecisionType)
       ? (decision as DecisionType)
       : undefined;
-    return this.selectionService.getProducts(batchId, page, pageSize, filterDecision);
+    const sortValue = sort === 'recommend' ? 'recommend' : undefined;
+    return this.selectionService.getProducts(batchId, page, pageSize, filterDecision, sortValue);
   }
 
   @Patch('products/:productId/decision')
@@ -129,6 +148,14 @@ export class SelectionController {
       `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
     );
     res.send(buffer);
+  }
+
+  @Patch('batches/:batchId/rename')
+  async renameBatch(
+    @Param('batchId') batchId: string,
+    @Body() dto: { fileName: string },
+  ) {
+    return this.selectionService.renameBatch(batchId, dto.fileName);
   }
 
   @Delete('batches/:batchId')

@@ -9,6 +9,7 @@ import { Button } from '@client/src/components/ui/button';
 import * as selection from '@client/src/api/selection';
 import type {
   BatchProgressResponse,
+  DecisionSyncResponse,
   DecisionType,
   ProductInfo,
 } from '@shared/api.interface';
@@ -45,19 +46,23 @@ function getImageProxyUrl(originalUrl: string | null): string | null {
 }
 
 function formatPrice(priceBrl: string | null, price: string | null): string {
-  const value = priceBrl ?? price;
-  if (!value) return '--';
-  if (value.includes('R$')) return value;
-  return `R$ ${value}`;
+  const candidates = [priceBrl, price].filter(
+    (item): item is string => Boolean(item && item.trim()),
+  );
+  if (candidates.length === 0) return '--';
+  const withSymbol = candidates.find((item) => /R\$|¥|\$/.test(item));
+  if (withSymbol) return withSymbol;
+  return `R$ ${candidates[0]}`;
 }
 
 interface BulkScreenerProps {
   batchId: string;
   progress: BatchProgressResponse | null;
   onProgressRefresh: () => Promise<void>;
+  sortMode: 'default' | 'recommend';
 }
 
-const BulkScreener = ({ batchId, progress, onProgressRefresh }: BulkScreenerProps) => {
+const BulkScreener = ({ batchId, progress, onProgressRefresh, sortMode }: BulkScreenerProps) => {
   const [products, setProducts] = useState<ProductInfo[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [filterDecision, setFilterDecision] = useState<DecisionType | 'untouched-only'>('untouched-only');
@@ -85,7 +90,14 @@ const BulkScreener = ({ batchId, progress, onProgressRefresh }: BulkScreenerProp
     setLoading(true);
     try {
       const queryDecision = decision === 'untouched-only' ? 'untouched' : decision;
-      const data = await selection.getProducts(batchId, page, BULK_PAGE_SIZE, queryDecision);
+      const querySort = sortMode === 'recommend' ? 'recommend' : undefined;
+      const data = await selection.getProducts(
+        batchId,
+        page,
+        BULK_PAGE_SIZE,
+        queryDecision,
+        querySort,
+      );
       if (page === 1) {
         setProducts(data.items);
       } else {
@@ -99,14 +111,74 @@ const BulkScreener = ({ batchId, progress, onProgressRefresh }: BulkScreenerProp
     } finally {
       setLoading(false);
     }
-  }, [batchId]);
+  }, [batchId, sortMode]);
 
   useEffect(() => {
     setProducts([]);
     setSelectedIds(new Set());
     setHasMore(true);
     loadPage(1, filterDecision);
-  }, [batchId, filterDecision, loadPage]);
+  }, [batchId, filterDecision, sortMode, loadPage]);
+
+  const bulkLastSyncRef = useRef<string | null>(null);
+  const syncBulkDecisions = useCallback(async () => {
+    if (submitting) return;
+    try {
+      const since = bulkLastSyncRef.current;
+      const data: DecisionSyncResponse = await selection.getDecisionSync(batchId, since);
+      bulkLastSyncRef.current = data.serverTime;
+      if (data.items.length === 0) return;
+
+      const changedMap = new Map<string, DecisionType>();
+      for (const item of data.items) {
+        changedMap.set(item.id, item.decision);
+      }
+
+      const currentFilter = filterDecision === 'untouched-only' ? 'untouched' : filterDecision;
+      const isFiltering = filterDecision !== 'untouched-only' || true;
+
+      setProducts((prev) => {
+        if (filterDecision === 'untouched-only') {
+          return prev.filter((p: ProductInfo) => {
+            const changed = changedMap.get(p.id);
+            const currentDecision = changed ?? p.decision;
+            return currentDecision === 'untouched';
+          });
+        }
+
+        return prev.map((p: ProductInfo) => {
+          const changed = changedMap.get(p.id);
+          if (changed && changed !== p.decision) {
+            return { ...p, decision: changed };
+          }
+          return p;
+        });
+      });
+
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const [id, decision] of changedMap) {
+          if (decision !== 'untouched' && filterDecision === 'untouched-only') {
+            next.delete(id);
+          }
+        }
+        return next;
+      });
+
+      void onProgressRefresh();
+    } catch (error) {
+      logger.error('同步商品状态失败', error);
+    }
+  }, [batchId, filterDecision, submitting, onProgressRefresh]);
+
+  useEffect(() => {
+    if (!batchId) return;
+    bulkLastSyncRef.current = new Date(Date.now() - 2000).toISOString();
+    const timer = setInterval(() => {
+      void syncBulkDecisions();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [batchId, syncBulkDecisions]);
 
   const handleLoadMore = useCallback(() => {
     if (loading || !hasMore) return;
@@ -328,9 +400,13 @@ const BulkScreener = ({ batchId, progress, onProgressRefresh }: BulkScreenerProp
           >
             {products.map((product, idx) => {
               const isSelected = selectedIds.has(product.id);
+              const errorCount = imageErrors[product.id] ?? 0;
+              const directSrc = product.imageUrl;
               const proxySrc = getImageProxyUrl(product.imageUrl);
-              const hasError = imageErrors[product.id] !== undefined;
-              const imgKey = `${product.id}-${imageErrors[product.id] ?? 0}`;
+              const hasError = errorCount >= 2;
+              const useProxy = errorCount >= 1 && proxySrc !== null;
+              const currentSrc = useProxy ? proxySrc : directSrc;
+              const imgKey = `${product.id}-${errorCount}`;
               const globalIndex = product.sortIndex;
               const colIndex = idx % columns;
               const isLastInRow = colIndex === columns - 1 || idx === products.length - 1;
@@ -358,16 +434,16 @@ const BulkScreener = ({ batchId, progress, onProgressRefresh }: BulkScreenerProp
                   } ${product.decision === 'discard' ? 'opacity-50' : ''}`}
                 >
                   <div className="relative w-full aspect-square bg-gray-100 overflow-hidden">
-                    {proxySrc && !hasError ? (
-                      <Image
-                        key={imgKey}
-                        src={proxySrc}
-                        alt={product.title}
-                        className="w-full h-full object-cover"
-                        loading="lazy"
-                        onError={() => handleImageError(product.id)}
-                      />
-                    ) : (
+                    {currentSrc && !hasError ? (
+                        <Image
+                          key={imgKey}
+                          src={currentSrc}
+                          alt={product.title}
+                          className="w-full h-full object-cover"
+                          loading="lazy"
+                          onError={() => handleImageError(product.id)}
+                        />
+                      ) : (
                       <div className="w-full h-full flex items-center justify-center text-gray-400 text-xs">
                         无图
                       </div>

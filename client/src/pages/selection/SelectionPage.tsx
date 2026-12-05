@@ -10,6 +10,7 @@ import {
   X,
   Download,
   RefreshCcw,
+  Sparkles,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { logger } from '@lark-apaas/client-toolkit/logger';
@@ -17,7 +18,6 @@ import { resolveAppUrl } from '@lark-apaas/client-toolkit/utils/resolveAppUrl';
 import { toast } from 'sonner';
 
 import { selection } from '@client/src/api';
-import { Image } from '@client/src/components/ui/image';
 import { Button } from '@client/src/components/ui/button';
 import { Input } from '@client/src/components/ui/input';
 import {
@@ -29,13 +29,17 @@ import {
 } from '@client/src/components/ui/dialog';
 import type {
   BatchProgressResponse,
+  BatchRegion,
+  BatchRegionSource,
   DecisionType,
   ProductInfo,
 } from '@shared/api.interface';
 import { UniversalLink } from '@lark-apaas/client-toolkit/components/UniversalLink';
 import BulkScreener from '@client/src/components/selection/BulkScreener';
+import BatchRegionTag from '@client/src/components/selection/BatchRegionTag';
+import ProductCard from '@client/src/components/selection/ProductCard';
 
-const PAGE_SIZE = 20;
+const PAGE_SIZE = 30;
 
 const DECISION_LABEL: Record<DecisionType, string> = {
   untouched: '未处理',
@@ -69,7 +73,6 @@ interface StatItem {
   barColor: string;
 }
 
-// 图片代理：将原始图片 URL 转换为后端代理地址（同域，绕过手机端网络限制）
 function getImageProxyUrl(originalUrl: string | null): string | null {
   if (!originalUrl) return null;
   return resolveAppUrl(`/api/selection/image-proxy?url=${encodeURIComponent(originalUrl)}`);
@@ -80,10 +83,13 @@ function formatPrice(
   priceBrl: string | null,
   price: string | null,
 ): string {
-  const value = priceBrl ?? price;
-  if (!value) return '--';
-  if (value.includes('R$')) return value;
-  return `R$ ${value}`;
+  const candidates = [priceBrl, price].filter(
+    (item): item is string => Boolean(item && item.trim()),
+  );
+  if (candidates.length === 0) return '--';
+  const withSymbol = candidates.find((item) => /R\$|¥|\$/.test(item));
+  if (withSymbol) return withSymbol;
+  return `R$ ${candidates[0]}`;
 }
 
 const SelectionPage = () => {
@@ -91,6 +97,10 @@ const SelectionPage = () => {
   const navigate = useNavigate();
 
   const [products, setProducts] = useState<ProductInfo[]>([]);
+  const productsRef = useRef<ProductInfo[]>([]);
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
   const [progress, setProgress] = useState<BatchProgressResponse | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
@@ -100,22 +110,31 @@ const SelectionPage = () => {
   const [qrDialogOpen, setQrDialogOpen] = useState(false);
   const [filterDecision, setFilterDecision] = useState<FilterDecision>(null);
   const [viewMode, setViewMode] = useState<'single' | 'bulk'>('single');
+  const [sortMode, setSortMode] = useState<'default' | 'recommend'>('default');
+  const [batchRegion, setBatchRegion] = useState<BatchRegion | null>(null);
+  const [batchRegionSource, setBatchRegionSource] = useState<BatchRegionSource | null>(null);
   const [jumpPanelOpen, setJumpPanelOpen] = useState(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportingType, setExportingType] = useState<'keep' | 'pending' | null>(null);
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [imageErrors, setImageErrors] = useState<Record<string, number>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const isInitialLoad = useRef(true);
   const didInitialScroll = useRef(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isDecisionLock = useRef(false);
+
+  const PULL_THRESHOLD = 70;
+  const [pullDistance, setPullDistance] = useState(0);
+  const [isPulling, setIsPulling] = useState(false);
+  const pullStartY = useRef(0);
+  const isRefreshing = useRef(false);
+  const isRefreshingData = useRef(false);
 
   const processedCount = progress?.processed ?? 0;
   const totalCount = progress?.total ?? 0;
-  const totalPages = totalCount > 0 ? Math.ceil(totalCount / PAGE_SIZE) : 1;
-  const pageStartIdx = (currentPage - 1) * PAGE_SIZE + 1;
-  const pageEndIdx = Math.min(currentPage * PAGE_SIZE, totalCount);
 
   const filterLabel = useMemo(() => {
     if (filterDecision === null) return '全部';
@@ -128,8 +147,25 @@ const SelectionPage = () => {
     return progress[filterDecision] ?? 0;
   }, [progress, filterDecision]);
 
+  const effectiveTotal = filterCount;
+
+  const { totalPages, pageStartIdx, pageEndIdx } = useMemo(() => {
+    const tp = effectiveTotal > 0 ? Math.ceil(effectiveTotal / PAGE_SIZE) : 1;
+    const start = (currentPage - 1) * PAGE_SIZE + 1;
+    const end = Math.min(currentPage * PAGE_SIZE, effectiveTotal);
+    return { totalPages: tp, pageStartIdx: start, pageEndIdx: end };
+  }, [currentPage, effectiveTotal]);
+
   const stats = useMemo<StatItem[]>(
     () => [
+      {
+        key: null,
+        label: '全部',
+        value: progress?.total ?? 0,
+        activeBg: 'bg-blue-50',
+        activeText: 'text-blue-700',
+        barColor: 'bg-blue-500',
+      },
       {
         key: 'keep',
         label: '要',
@@ -174,6 +210,21 @@ const SelectionPage = () => {
 
   const getOriginalIndex = (product: ProductInfo): number => product.sortIndex;
 
+  const loadBatchRegion = useCallback(async () => {
+    if (!batchId) return;
+    try {
+      const data = await selection.getBatchDetail(batchId);
+      setBatchRegion(data.region);
+      setBatchRegionSource(data.regionSource ?? null);
+    } catch (error) {
+      logger.error('获取批次地区失败', error);
+    }
+  }, [batchId]);
+
+  useEffect(() => {
+    void loadBatchRegion();
+  }, [loadBatchRegion]);
+
   const fetchProgress = useCallback(async () => {
     if (!batchId) return;
     try {
@@ -184,42 +235,121 @@ const SelectionPage = () => {
     }
   }, [batchId]);
 
+  const lastSyncTimeRef = useRef<string | null>(null);
+  const syncDecisions = useCallback(async () => {
+    if (!batchId) return;
+    if (isDecisionLock.current) return;
+    try {
+      const data = await selection.getDecisionSync(batchId, lastSyncTimeRef.current);
+      lastSyncTimeRef.current = data.serverTime;
+      if (data.items.length === 0) return;
+
+      const changedMap = new Map<string, { decision: DecisionType; sortIndex: number }>();
+      for (const item of data.items) {
+        changedMap.set(item.id, { decision: item.decision, sortIndex: item.sortIndex });
+      }
+
+      setProducts((prev) => {
+        if (filterDecision === null) {
+          return prev.map((p: ProductInfo) => {
+            const changed = changedMap.get(p.id);
+            if (changed && changed.decision !== p.decision) {
+              return { ...p, decision: changed.decision };
+            }
+            return p;
+          });
+        }
+
+        const filtered = prev.filter((p: ProductInfo) => {
+          const changed = changedMap.get(p.id);
+          const currentDecision = changed ? changed.decision : p.decision;
+          return currentDecision === filterDecision;
+        });
+
+        if (filtered.length !== prev.length) {
+          requestAnimationFrame(() => {
+            setCurrentIndex((prevIdx) =>
+              Math.min(prevIdx, Math.max(0, filtered.length - 1)),
+            );
+          });
+        }
+
+        return filtered.map((p: ProductInfo) => {
+          const changed = changedMap.get(p.id);
+          if (changed && changed.decision !== p.decision) {
+            return { ...p, decision: changed.decision };
+          }
+          return p;
+        });
+      });
+    } catch (error) {
+      logger.error('同步商品状态失败', error);
+    }
+  }, [batchId, filterDecision]);
+
+  useEffect(() => {
+    if (!batchId) return;
+    const timer = setInterval(() => {
+      void fetchProgress();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [batchId, fetchProgress]);
+
+  useEffect(() => {
+    if (!batchId) return;
+    const timer = setInterval(() => {
+      void syncDecisions();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [batchId, syncDecisions]);
+
   const loadPage = useCallback(
     async (page: number) => {
-      if (!batchId || loading) return;
+      if (!batchId) return;
+      if (page > 1 && loadingRef.current) return;
+      const myRequestId = requestIdRef.current + 1;
+      requestIdRef.current = myRequestId;
+      loadingRef.current = true;
       setLoading(true);
       try {
+        const decisionParam = filterDecision ?? undefined;
+        const sortParam = sortMode === 'recommend' ? 'recommend' : undefined;
         const data = await selection.getProducts(
           batchId,
           page,
           PAGE_SIZE,
-          filterDecision ?? undefined,
+          decisionParam,
+          sortParam,
         );
+        if (requestIdRef.current !== myRequestId) return;
         setProducts((prev) => {
           if (page === 1) return data.items;
-          // 避免重复
-          const existingIds = new Set(prev.map((p) => p.id));
+          const existingIds = new Set(prev.map((p: ProductInfo) => p.id));
           const newItems = data.items.filter(
-            (item) => !existingIds.has(item.id),
+            (item: ProductInfo) => !existingIds.has(item.id),
           );
           return [...prev, ...newItems];
         });
         setCurrentPage(page);
-        setHasMore(data.items.length === PAGE_SIZE);
+        setHasMore(data.items.length === PAGE_SIZE && (data.total ?? 0) > page * PAGE_SIZE);
         setLoadError(null);
       } catch (error) {
+        if (requestIdRef.current !== myRequestId) return;
         logger.error('加载商品失败', error);
         toast.error('加载商品失败，请下拉刷新');
         setLoadError('加载商品失败，请检查网络后重试');
       } finally {
-        setLoading(false);
+        if (requestIdRef.current === myRequestId) {
+          loadingRef.current = false;
+          setLoading(false);
+        }
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [batchId, loading, filterDecision],
+    [batchId, filterDecision, viewMode, sortMode],
   );
 
-  // 初始加载 & 筛选切换
+  // 初始加载 & 筛选切换（bulk 模式下 filterDecision 变化触发；single 模式下 filterDecision 不变）
   useEffect(() => {
     if (!batchId) return;
     isInitialLoad.current = true;
@@ -227,13 +357,55 @@ const SelectionPage = () => {
     setProducts([]);
     setHasMore(true);
     setCurrentPage(1);
+    indexChangedByScroll.current = true;
     setCurrentIndex(0);
+    window.scrollTo({ top: 0, behavior: 'instant' });
     fetchProgress();
+    lastSyncTimeRef.current = new Date(Date.now() - 2000).toISOString();
     loadPage(1).finally(() => {
-      isInitialLoad.current = false;
+      // 初始加载完成后，把第一个商品滚动到顶部导航下方
+      setTimeout(() => {
+        const firstProduct = productsRef.current[0];
+        if (firstProduct) {
+          const el = cardRefs.current.get(firstProduct.id);
+          if (el) {
+            isScrollingToIndex.current = true;
+            const rect = el.getBoundingClientRect();
+            const navOffset = 56; // 顶部导航栏高度 + 一点间距
+            window.scrollTo({
+              top: window.scrollY + rect.top - navOffset,
+              behavior: 'instant',
+            });
+            setTimeout(() => {
+              isScrollingToIndex.current = false;
+            }, 300);
+          }
+        }
+        didInitialScroll.current = true;
+        isInitialLoad.current = false;
+        indexChangedByScroll.current = false;
+      }, 0);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchId, filterDecision]);
+  }, [batchId, filterDecision, viewMode, sortMode]);
+
+  useEffect(() => {
+    const prev = history.scrollRestoration;
+    if ('scrollRestoration' in history) {
+      history.scrollRestoration = 'manual';
+    }
+    return () => {
+      if ('scrollRestoration' in history) {
+        history.scrollRestoration = prev;
+      }
+    };
+  }, []);
+
+  const loadingRef = useRef(false);
+  const requestIdRef = useRef(0);
+  useEffect(() => {
+    loadingRef.current = loading;
+  }, [loading]);
 
   // IntersectionObserver 加载更多
   useEffect(() => {
@@ -245,7 +417,7 @@ const SelectionPage = () => {
         if (
           entry.isIntersecting &&
           hasMore &&
-          !loading &&
+          !loadingRef.current &&
           !isInitialLoad.current
         ) {
           loadPage(currentPage + 1);
@@ -256,61 +428,44 @@ const SelectionPage = () => {
 
     observer.observe(sentinelRef.current);
     return () => observer.disconnect();
-  }, [hasMore, loading, currentPage, loadPage]);
+  }, [hasMore, currentPage, loadPage]);
 
-  // 滚动到指定索引的商品
-  const scrollToIndex = useCallback((idx: number) => {
-    if (idx < 0 || idx >= products.length) return;
-    const product = products[idx];
-    if (!product) return;
-    const el = cardRefs.current.get(product.id);
-    if (el) {
-      const behavior: ScrollBehavior = didInitialScroll.current
-        ? 'smooth'
-        : 'instant';
-      el.scrollIntoView({ behavior, block: 'center' });
-      didInitialScroll.current = true;
-    }
-  }, [products]);
+  const isScrollingToIndex = useRef(false);
+  const indexChangedByScroll = useRef(false);
+  const lastUserScrollTime = useRef(0);
 
-  // currentIndex 变化时自动滚动到对应商品
-  useEffect(() => {
-    if (products.length === 0) return;
-    const safeIndex = Math.min(currentIndex, products.length - 1);
-    scrollToIndex(safeIndex);
-  }, [currentIndex, products.length, scrollToIndex]);
+  const scrollToIndex = useCallback(
+    (idx: number, behavior: ScrollBehavior = 'instant') => {
+      const items = productsRef.current;
+      if (idx < 0 || idx >= items.length) return;
+      const product = items[idx];
+      if (!product) return;
+      const el = cardRefs.current.get(product.id);
+      if (el) {
+        isScrollingToIndex.current = true;
+        el.scrollIntoView({ behavior, block: 'center' });
+        didInitialScroll.current = true;
+        setTimeout(() => {
+          isScrollingToIndex.current = false;
+        }, 300);
+      }
+    },
+    [],
+  );
 
-  // 初始加载完成后自动聚焦第一个商品（products 从无到有时触发）
-  useEffect(() => {
-    if (
-      !isInitialLoad.current &&
-      products.length > 0 &&
-      !didInitialScroll.current
-    ) {
-      scrollToIndex(0);
-    }
-  }, [products.length, scrollToIndex]);
 
-  // 接近末尾时自动加载下一页
+
   useEffect(() => {
     if (
       hasMore &&
-      !loading &&
+      !loadingRef.current &&
       !isInitialLoad.current &&
       products.length > 0 &&
       currentIndex >= products.length - 5
     ) {
       loadPage(currentPage + 1);
     }
-  }, [currentIndex, products.length, hasMore, loading, currentPage, loadPage]);
-
-  const handleImageError = useCallback((productId: string) => {
-    setImageErrors((prev) => ({ ...prev, [productId]: Date.now() }));
-  }, []);
-
-  const handleImageRetry = useCallback((productId: string) => {
-    setImageErrors((prev) => ({ ...prev, [productId]: Date.now() }));
-  }, []);
+  }, [currentIndex, products.length, hasMore, currentPage, loadPage]);
 
   const handleDecision = useCallback(
     async (decision: DecisionType) => {
@@ -320,52 +475,70 @@ const SelectionPage = () => {
 
       const productId = product.id;
       const prevProducts = products;
-      const willBeRemoved = filterDecision !== null && decision !== filterDecision;
-      const currentSortIndex = getOriginalIndex(product);
+      const prevDecision = product.decision;
+      const isFiltering = filterDecision !== null;
+      const willLeaveFilter = isFiltering && decision !== filterDecision;
 
-      // 乐观更新
-      if (willBeRemoved) {
+      if (willLeaveFilter) {
         setProducts((prev) => prev.filter((p) => p.id !== productId));
-        // 找到下一个比当前 sortIndex 大的商品
-        const remaining = prevProducts.filter((p) => p.id !== productId);
-        if (remaining.length === 0) {
-          setCurrentIndex(0);
-        } else {
-          const nextItem = remaining.find(
-            (p) => getOriginalIndex(p) > currentSortIndex,
-          );
-          const nextIdx = nextItem
-            ? remaining.indexOf(nextItem)
-            : remaining.length - 1;
-          setCurrentIndex(Math.max(0, nextIdx));
-        }
       } else {
         setProducts((prev) =>
           prev.map((p) => (p.id === productId ? { ...p, decision } : p)),
         );
-        // 前进到下一个商品（按数组顺序，已由 sortIndex 排序保证）
-        const nextIndex = Math.min(currentIndex + 1, prevProducts.length - 1);
+        const nextIndex = Math.min(currentIndex + 1, products.length - 1);
         setCurrentIndex(nextIndex);
       }
+
+      isDecisionLock.current = true;
+
+      setTimeout(() => {
+        const targetIdx = willLeaveFilter
+          ? Math.min(currentIndex, Math.max(0, prevProducts.length - 2))
+          : Math.min(currentIndex + 1, prevProducts.length - 1);
+        const referenceArr = willLeaveFilter
+          ? prevProducts.filter((p) => p.id !== productId)
+          : prevProducts;
+        const targetProduct = referenceArr[targetIdx];
+        if (targetProduct) {
+          const el = cardRefs.current.get(targetProduct.id);
+          if (el) {
+            isScrollingToIndex.current = true;
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            setTimeout(() => {
+              isScrollingToIndex.current = false;
+            }, 300);
+          }
+        }
+      }, 0);
+
+      setTimeout(() => {
+        isDecisionLock.current = false;
+      }, 800);
 
       try {
         await selection.setProductDecision(productId, decision);
         await fetchProgress();
       } catch (error) {
         logger.error('判定失败', error);
-        toast.error('判定失败，请重试');
-        // 回滚：恢复原始列表与索引
-        setProducts(prevProducts);
-        const rollbackIndex = prevProducts.findIndex(
-          (p: ProductInfo) => p.id === productId,
-        );
-        if (rollbackIndex >= 0) {
-          setCurrentIndex(rollbackIndex);
+        toast.error('判定失败，已自动回滚');
+        if (willLeaveFilter) {
+          setProducts((prev) => {
+            const restored = [...prev];
+            const insertIdx = Math.min(currentIndex, prev.length);
+            restored.splice(insertIdx, 0, { ...product, decision: prevDecision });
+            return restored;
+          });
+          setCurrentIndex(currentIndex);
+        } else {
+          setProducts((prev) =>
+            prev.map((p) => (p.id === productId ? { ...p, decision: prevDecision } : p)),
+          );
+          setCurrentIndex(prevProducts.findIndex((p: ProductInfo) => p.id === productId));
         }
         fetchProgress();
       }
     },
-    [currentIndex, products, fetchProgress, filterDecision, getOriginalIndex],
+    [currentIndex, products, fetchProgress, filterDecision],
   );
 
   const handleJumpPage = useCallback(async () => {
@@ -380,20 +553,23 @@ const SelectionPage = () => {
     }
     setLoading(true);
     try {
+      const decisionParam = filterDecision ?? undefined;
+      const sortParam = sortMode === 'recommend' ? 'recommend' : undefined;
       const allItems: ProductInfo[] = [];
       for (let p = 1; p <= page; p++) {
         const data = await selection.getProducts(
           batchId,
           p,
           PAGE_SIZE,
-          filterDecision ?? undefined,
+          decisionParam,
+          sortParam,
         );
         allItems.push(...data.items);
         if (data.items.length < PAGE_SIZE) break;
       }
       setProducts(allItems);
       setCurrentPage(page);
-      setHasMore(page < totalPages && allItems.length === page * PAGE_SIZE);
+      setHasMore(allItems.length < effectiveTotal && allItems.length >= page * PAGE_SIZE);
 
       // 滚动到该页第一个商品并设为当前聚焦
       const firstIdx = (page - 1) * PAGE_SIZE;
@@ -416,46 +592,60 @@ const SelectionPage = () => {
     } finally {
       setLoading(false);
     }
-  }, [pageInput, batchId, totalPages, filterDecision]);
+  }, [pageInput, batchId, totalPages, filterDecision, effectiveTotal, viewMode, sortMode]);
 
   const handleJumpIndex = useCallback(async () => {
-    const index = parseInt(indexInput, 10);
-    if (isNaN(index) || index < 1) {
+    const sortIdx = parseInt(indexInput, 10);
+    if (isNaN(sortIdx) || sortIdx < 1) {
       toast.error('请输入有效的商品序号');
       return;
     }
-    if (index > totalCount) {
+    if (sortIdx > totalCount) {
       toast.error(`序号超出范围，共 ${totalCount} 个商品`);
       return;
     }
-    const targetPage = Math.ceil(index / PAGE_SIZE);
     setLoading(true);
     try {
+      const decisionParam = filterDecision ?? undefined;
       const allItems: ProductInfo[] = [];
-      for (let page = 1; page <= targetPage; page++) {
+      let page = 1;
+      let found = false;
+      let targetArrIdx = -1;
+      while (!found) {
         const data = await selection.getProducts(
           batchId,
           page,
           PAGE_SIZE,
-          filterDecision ?? undefined,
+          decisionParam,
         );
         allItems.push(...data.items);
-        if (data.items.length < PAGE_SIZE) break;
+        for (let i = 0; i < data.items.length; i += 1) {
+          const item = data.items[i];
+          if (item && item.sortIndex >= sortIdx) {
+            targetArrIdx = allItems.length - data.items.length + i;
+            found = true;
+            break;
+          }
+        }
+        if (data.items.length < PAGE_SIZE) {
+          if (!found) {
+            targetArrIdx = allItems.length - 1;
+            found = true;
+          }
+          break;
+        }
+        page += 1;
+        if (page > totalPages + 5) break;
       }
       setProducts(allItems);
-      setCurrentPage(targetPage);
-      setHasMore(
-        targetPage < totalPages && allItems.length === targetPage * PAGE_SIZE,
-      );
+      setCurrentPage(Math.max(1, page));
+      setHasMore(allItems.length < effectiveTotal);
 
-      // 滚动到目标商品并设为当前聚焦
-      const targetIdx = index - 1;
-      const targetItem = allItems[targetIdx];
-      if (targetItem) {
+      if (targetArrIdx >= 0 && allItems[targetArrIdx]) {
         didInitialScroll.current = false;
-        setCurrentIndex(targetIdx);
+        setCurrentIndex(targetArrIdx);
         setTimeout(() => {
-          const el = cardRefs.current.get(targetItem.id);
+          const el = cardRefs.current.get(allItems[targetArrIdx].id);
           el?.scrollIntoView({
             behavior: 'instant' as ScrollBehavior,
             block: 'center',
@@ -469,39 +659,108 @@ const SelectionPage = () => {
     } finally {
       setLoading(false);
     }
-  }, [indexInput, batchId, totalCount, totalPages, filterDecision]);
+  }, [indexInput, batchId, totalCount, totalPages, filterDecision, effectiveTotal, viewMode, sortMode]);
 
   const handleRefresh = useCallback(() => {
+    isRefreshingData.current = true;
     fetchProgress();
     setLoadError(null);
     setProducts([]);
     setHasMore(true);
     setCurrentPage(1);
+    indexChangedByScroll.current = true;
     setCurrentIndex(0);
-    loadPage(1);
+    void loadPage(1).then(() => {
+      setTimeout(() => {
+        const firstProduct = productsRef.current[0];
+        if (firstProduct) {
+          const el = cardRefs.current.get(firstProduct.id);
+          if (el) {
+            isScrollingToIndex.current = true;
+            const rect = el.getBoundingClientRect();
+            const navOffset = 56;
+            window.scrollTo({
+              top: window.scrollY + rect.top - navOffset,
+              behavior: 'instant',
+            });
+            setTimeout(() => {
+              isScrollingToIndex.current = false;
+            }, 300);
+          }
+        }
+        indexChangedByScroll.current = false;
+        isRefreshingData.current = false;
+        didInitialScroll.current = true;
+      }, 0);
+    });
   }, [fetchProgress, loadPage]);
+
+  const handleTouchStart = useCallback((e: React.TouchEvent) => {
+    pullStartY.current = e.touches[0].clientY;
+    lastUserScrollTime.current = Date.now();
+  }, []);
+
+  const handleTouchMove = useCallback((e: React.TouchEvent) => {
+    if (isRefreshing.current) return;
+    lastUserScrollTime.current = Date.now();
+    const currentY = e.touches[0].clientY;
+    const deltaY = currentY - pullStartY.current;
+    if (deltaY > 0 && window.scrollY <= 2) {
+      const distance = Math.min(deltaY * 0.5, 120);
+      setPullDistance(distance);
+      setIsPulling(true);
+    } else if (isPulling && deltaY <= 0) {
+      setPullDistance(0);
+      setIsPulling(false);
+    }
+  }, [isPulling]);
+
+  const handleTouchEnd = useCallback(() => {
+    if (!isPulling || isRefreshing.current) {
+      setPullDistance(0);
+      setIsPulling(false);
+      return;
+    }
+    if (pullDistance >= PULL_THRESHOLD) {
+      isRefreshing.current = true;
+      setPullDistance(PULL_THRESHOLD);
+      handleRefresh();
+      setTimeout(() => {
+        setPullDistance(0);
+        setIsPulling(false);
+        isRefreshing.current = false;
+      }, 800);
+    } else {
+      setPullDistance(0);
+      setIsPulling(false);
+    }
+  }, [isPulling, pullDistance, handleRefresh]);
 
   const handleExport = useCallback(
     async (decision: 'keep' | 'pending') => {
-      if (!batchId) return;
-      setExportDialogOpen(false);
+      if (!batchId || exportingType) return;
+      setExportingType(decision);
       try {
-        const blob = await selection.exportExcel(batchId, decision);
+        const { blob, fileName } = await selection.exportExcel(batchId, decision);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${decision === 'keep' ? '要' : '待定'}_清单_${batchId.slice(0, 8)}.xlsx`;
+        a.download =
+          fileName ?? `${decision === 'keep' ? '要' : '待定'}_清单_${batchId.slice(0, 8)}.xlsx`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
         toast.success('导出成功');
+        setExportDialogOpen(false);
       } catch (error) {
         logger.error('导出失败', error);
-        toast.error('导出失败');
+        toast.error('导出失败，请稍后重试');
+      } finally {
+        setExportingType(null);
       }
     },
-    [batchId],
+    [batchId, exportingType],
   );
 
   const handleStatClick = useCallback((key: FilterDecision) => {
@@ -525,11 +784,109 @@ const SelectionPage = () => {
   }, []);
 
   const handleCardClick = useCallback((idx: number) => {
+    isScrollingToIndex.current = true;
     setCurrentIndex(idx);
   }, []);
 
+  const currentIndexRef = useRef(0);
+  useEffect(() => {
+    currentIndexRef.current = currentIndex;
+  }, [currentIndex]);
+
+  const updateCurrentFromScroll = useCallback(() => {
+    if (isScrollingToIndex.current) return;
+    if (isDecisionLock.current) return;
+    if (isInitialLoad.current || isRefreshingData.current) return;
+    if (!didInitialScroll.current) return;
+    // 守卫：距最后一次用户滚动超过 100ms 且非程序滚动时，不更新 currentIndex
+    // 防止图片加载、内容追加等被动滚动触发 currentIndex 变化
+    const now = Date.now();
+    if (now - lastUserScrollTime.current > 100) return;
+    const items = productsRef.current;
+    if (items.length === 0) return;
+
+    const viewportH = window.innerHeight;
+    const topOffset = 112;
+    const bottomOffset = 150;
+    const visibleTop = topOffset;
+    const visibleBottom = viewportH - bottomOffset;
+    if (visibleBottom <= visibleTop) return;
+
+    let bestIdx = currentIndexRef.current;
+    let bestVisibleRatio = 0;
+
+    for (let i = 0; i < items.length; i += 1) {
+      const p = items[i];
+      if (!p) continue;
+      const el = cardRefs.current.get(p.id);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom <= visibleTop || rect.top >= visibleBottom) continue;
+      const overlapTop = Math.max(rect.top, visibleTop);
+      const overlapBottom = Math.min(rect.bottom, visibleBottom);
+      const visiblePx = Math.max(0, overlapBottom - overlapTop);
+      const cardH = rect.height || 1;
+      const ratio = visiblePx / cardH;
+      if (ratio > bestVisibleRatio) {
+        bestVisibleRatio = ratio;
+        bestIdx = i;
+      }
+    }
+
+    if (bestVisibleRatio <= 0) return;
+    if (bestIdx === currentIndexRef.current) return;
+
+    const currentEl = cardRefs.current.get(items[currentIndexRef.current]?.id ?? '');
+    let currentRatio = 0;
+    if (currentEl) {
+      const rect = currentEl.getBoundingClientRect();
+      const overlapTop = Math.max(rect.top, visibleTop);
+      const overlapBottom = Math.min(rect.bottom, visibleBottom);
+      const visiblePx = Math.max(0, overlapBottom - overlapTop);
+      const cardH = rect.height || 1;
+      currentRatio = visiblePx / cardH;
+    }
+
+    if (bestVisibleRatio > currentRatio + 0.2) {
+      indexChangedByScroll.current = true;
+      setCurrentIndex(bestIdx);
+      setTimeout(() => {
+        indexChangedByScroll.current = false;
+      }, 0);
+    }
+  }, []);
+
+  useEffect(() => {
+    let ticking = false;
+    const onScroll = () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        ticking = false;
+        updateCurrentFromScroll();
+      });
+    };
+    const onUserActiveScroll = () => {
+      lastUserScrollTime.current = Date.now();
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('touchstart', onUserActiveScroll, { passive: true });
+    window.addEventListener('touchmove', onUserActiveScroll, { passive: true });
+    window.addEventListener('wheel', onUserActiveScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('touchstart', onUserActiveScroll);
+      window.removeEventListener('touchmove', onUserActiveScroll);
+      window.removeEventListener('wheel', onUserActiveScroll);
+    };
+  }, [updateCurrentFromScroll]);
+
   const showEmpty =
-    !loading && products.length === 0 && !loadError && totalCount > 0 && filterDecision !== null;
+    !loading &&
+    products.length === 0 &&
+    !loadError &&
+    totalCount > 0 &&
+    filterDecision !== null;
   const showLoadError = !loading && products.length === 0 && loadError !== null;
   const showNothingLoaded = !loading && products.length === 0 && !loadError && totalCount === 0 && progress !== null;
 
@@ -550,13 +907,18 @@ const SelectionPage = () => {
               type="button"
               onClick={() => navigate('/')}
               className="w-9 h-9 flex items-center justify-center rounded-full hover:bg-gray-100 active:bg-gray-200"
-              aria-label="返回首页"
-            >
-              <ArrowLeft className="w-5 h-5 text-gray-700" />
-            </button>
-            <span className="text-sm font-medium text-gray-800">
-              已处理 {processedCount} / 总数 {totalCount}
-            </span>
+            aria-label="返回首页"
+          >
+            <ArrowLeft className="w-5 h-5 text-gray-700" />
+          </button>
+          <BatchRegionTag
+            region={batchRegion}
+            regionSource={batchRegionSource}
+            className="text-[11px] px-2 py-1"
+          />
+          <span className="text-sm font-medium text-gray-800">
+            已处理 {processedCount} / 总数 {totalCount}
+          </span>
             <div className="flex rounded-lg border border-gray-200 overflow-hidden">
               <button
                 type="button"
@@ -580,6 +942,34 @@ const SelectionPage = () => {
               >
                 批量初筛
               </button>
+            </div>
+            <div className="flex items-center gap-2 ml-3 pl-3 border-l border-gray-200">
+              <span className="text-xs text-gray-500">排序</span>
+              <div className="flex rounded-lg border border-gray-200 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setSortMode('default')}
+                  className={`px-3 py-1 text-xs font-medium transition-colors ${
+                    sortMode === 'default'
+                      ? 'bg-blue-500 text-white'
+                      : 'bg-white text-gray-600 hover:bg-gray-50'
+                  }`}
+                >
+                  默认
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSortMode('recommend')}
+                  className={`px-3 py-1 text-xs font-medium transition-colors flex items-center gap-1 ${
+                    sortMode === 'recommend'
+                      ? 'bg-blue-500 text-white'
+                      : 'bg-white text-gray-600 hover:bg-gray-50'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3" />
+                  推荐
+                </button>
+              </div>
             </div>
           </div>
           <div className="flex items-center gap-1">
@@ -622,10 +1012,23 @@ const SelectionPage = () => {
           >
             <ArrowLeft className="w-5 h-5 text-gray-700" />
           </button>
+          <BatchRegionTag
+            region={batchRegion}
+            regionSource={batchRegionSource}
+            className="mr-1"
+          />
           <div className="text-[13px] font-medium text-gray-800 flex-1 text-center px-1 truncate">
             已处理 {processedCount} / 总数 {totalCount}
           </div>
           <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => setSortMode(sortMode === 'recommend' ? 'default' : 'recommend')}
+              className={`w-9 h-9 flex items-center justify-center rounded-full hover:bg-gray-100 active:bg-gray-200 ${sortMode === 'recommend' ? 'text-purple-500' : 'text-gray-700'}`}
+              aria-label={sortMode === 'recommend' ? '推荐排序' : '默认排序'}
+            >
+              <Sparkles className="w-5 h-5" />
+            </button>
             <button
               type="button"
               onClick={() => setExportDialogOpen(true)}
@@ -665,22 +1068,22 @@ const SelectionPage = () => {
                 key={stat.key}
                 type="button"
                 onClick={() => handleStatClick(stat.key)}
-                className={`flex-1 flex flex-col items-center py-2.5 transition-colors cursor-pointer relative ${
+                className={`flex-1 flex flex-col items-center py-1.5 transition-colors cursor-pointer relative ${
                   isActive ? `${stat.activeBg}` : 'hover:bg-gray-50 active:bg-gray-100'
                 }`}
                 aria-pressed={isActive}
               >
                 <span
-                  className={`text-base font-bold ${
-                    isActive ? stat.activeText : 'text-gray-800'
+                  className={`text-[15px] font-bold ${
+                    isActive ? stat.activeText : 'text-gray-700'
                   }`}
                 >
                   {stat.value}
                 </span>
-                <span className="text-[11px] text-gray-500">{stat.label}</span>
+                <span className={`text-[10px] ${isActive ? 'text-gray-700 font-medium' : 'text-gray-500'}`}>{stat.label}</span>
                 {isActive && (
                   <span
-                    className={`absolute bottom-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full ${stat.barColor}`}
+                    className={`absolute bottom-0 left-1/2 -translate-x-1/2 w-10 h-0.5 rounded-full ${stat.barColor}`}
                   />
                 )}
               </button>
@@ -705,8 +1108,22 @@ const SelectionPage = () => {
           </div>
         )}
 
-        {/* 跳转控制 - 可折叠 */}
-        {jumpPanelOpen && (
+        {/* AI 推荐排序提示条 */}
+        {sortMode === 'recommend' && (
+          <div className="px-3 py-2 border-t border-gray-100 bg-gradient-to-r from-purple-50 to-blue-50 max-w-lg mx-auto w-full">
+            <div className="flex items-start gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-purple-500 shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0">
+                <p className="text-xs text-purple-700 font-medium">
+                  AI 推荐排序 · 按单达人产出、价格、类目、销量综合评分，越靠前越值得优先看
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 跳转控制 - 可折叠（推荐排序下隐藏） */}
+        {jumpPanelOpen && sortMode !== 'recommend' && (
           <div className="flex items-center gap-2 px-3 py-2 border-t border-gray-100 bg-gray-50 max-w-lg mx-auto w-full">
             <div className="flex-1 flex flex-col gap-0.5 min-w-0">
               <div className="flex items-center gap-1 min-w-0">
@@ -755,19 +1172,21 @@ const SelectionPage = () => {
           </div>
         )}
 
-        {/* 展开/收起跳转面板按钮 */}
-        <button
-          type="button"
-          onClick={() => setJumpPanelOpen((v) => !v)}
-          className="w-full flex items-center justify-center py-1 text-[10px] text-gray-400 hover:text-gray-600 border-t border-gray-100 max-w-lg mx-auto"
-          aria-label={jumpPanelOpen ? '收起跳转' : '展开跳转'}
-        >
-          {jumpPanelOpen ? (
-            <ChevronUp className="w-3 h-3" />
-          ) : (
-            <ChevronDown className="w-3 h-3" />
-          )}
-        </button>
+        {/* 展开/收起跳转面板按钮（推荐排序下隐藏） */}
+        {sortMode !== 'recommend' && (
+          <button
+            type="button"
+            onClick={() => setJumpPanelOpen((v) => !v)}
+            className="w-full flex items-center justify-center py-1 text-[10px] text-gray-400 hover:text-gray-600 border-t border-gray-100 max-w-lg mx-auto"
+            aria-label={jumpPanelOpen ? '收起跳转' : '展开跳转'}
+          >
+            {jumpPanelOpen ? (
+              <ChevronUp className="w-3 h-3" />
+            ) : (
+              <ChevronDown className="w-3 h-3" />
+            )}
+          </button>
+        )}
       </div>
 
       {/* 二维码弹窗 */}
@@ -803,22 +1222,35 @@ const SelectionPage = () => {
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3 py-2">
+            {exportingType && (
+              <div className="flex items-center gap-2 px-3 py-2 bg-blue-50 rounded-lg text-sm text-blue-700">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>正在导出，请稍候...</span>
+              </div>
+            )}
             <button
               type="button"
               onClick={() => handleExport('keep')}
-              className="w-full h-12 bg-green-500 text-white font-medium rounded-lg hover:bg-green-600 active:bg-green-700 text-sm"
+              disabled={exportingType !== null}
+              className={`w-full h-12 font-medium rounded-lg text-sm flex items-center justify-center gap-2 transition-colors ${exportingType === 'keep' ? 'bg-green-400 text-white cursor-not-allowed' : exportingType ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-green-500 text-white hover:bg-green-600 active:bg-green-700'}`}
               data-ai-section-type="button"
             >
-              导出"要"清单
+              {exportingType === 'keep' && <Loader2 className="w-4 h-4 animate-spin" />}
+              {exportingType === 'keep' ? '导出中...' : '导出"要"清单'}
             </button>
             <button
               type="button"
               onClick={() => handleExport('pending')}
-              className="w-full h-12 bg-amber-400 text-gray-900 font-medium rounded-lg hover:bg-amber-500 active:bg-amber-600 text-sm"
+              disabled={exportingType !== null}
+              className={`w-full h-12 font-medium rounded-lg text-sm flex items-center justify-center gap-2 transition-colors ${exportingType === 'pending' ? 'bg-amber-300 text-gray-900 cursor-not-allowed' : exportingType ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-amber-400 text-gray-900 hover:bg-amber-500 active:bg-amber-600'}`}
               data-ai-section-type="button"
             >
-              导出"待定"清单
+              {exportingType === 'pending' && <Loader2 className="w-4 h-4 animate-spin" />}
+              {exportingType === 'pending' ? '导出中...' : '导出"待定"清单'}
             </button>
+            <p className="text-xs text-gray-400 text-center pt-1">
+              导出包含商品图片，数据量大时可能需要等待数十秒
+            </p>
           </div>
         </DialogContent>
       </Dialog>
@@ -830,14 +1262,41 @@ const SelectionPage = () => {
             batchId={batchId}
             progress={progress}
             onProgressRefresh={fetchProgress}
+            sortMode={sortMode}
           />
         )}
       </div>
 
       {/* 逐个精选视图（手机+桌面单条模式） */}
       <div className={viewMode === 'bulk' ? 'hidden lg:hidden' : ''}>
+      {/* 下拉刷新提示 */}
+      {pullDistance > 0 && (
+        <div
+          className="fixed top-[112px] left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-4 py-2 bg-white rounded-full shadow-md text-xs text-gray-600 transition-transform"
+          style={{ transform: `translateX(-50%) translateY(${pullDistance - 20}px)` }}
+        >
+          {pullDistance >= PULL_THRESHOLD ? (
+            <>
+              <RefreshCw className="w-3.5 h-3.5 text-blue-500 animate-spin" />
+              <span>释放立即刷新</span>
+            </>
+          ) : (
+            <>
+              <ChevronDown className="w-3.5 h-3.5" />
+              <span>下拉刷新</span>
+            </>
+          )}
+        </div>
+      )}
       {/* 商品卡片流 */}
-      <div className="flex-1 w-full pt-[112px] pb-[150px] px-3 max-w-lg mx-auto">
+      <div
+        ref={scrollContainerRef}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        className="flex-1 w-full pt-[112px] pb-[150px] px-3 max-w-lg mx-auto overscroll-y-contain"
+        style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+      >
          {showLoadError ? (
            <div className="flex flex-col items-center justify-center py-20">
              <p className="text-sm text-red-500 font-medium">{loadError}</p>
@@ -888,104 +1347,23 @@ const SelectionPage = () => {
           <div className="flex flex-col gap-3 w-full" data-ai-section-type="card-list">
              {products.map((product, idx) => {
                const isCurrent = currentIndex === idx;
-               const proxySrc = getImageProxyUrl(product.imageUrl);
-               const hasError = imageErrors[product.id] !== undefined;
-               const imgKey = `${product.id}-${imageErrors[product.id] ?? 0}`;
-
                return (
                  <div
                    key={product.id}
                    ref={setCardRef(product.id)}
                    data-product-id={product.id}
-                   role="button"
-                   tabIndex={0}
-                   onClick={() => handleCardClick(idx)}
-                   onKeyDown={(e) => {
-                     if (e.key === 'Enter' || e.key === ' ') {
-                       e.preventDefault();
-                       handleCardClick(idx);
-                     }
-                   }}
-                   aria-pressed={isCurrent}
-                   aria-label={`${product.title}${isCurrent ? '（当前）' : ''}`}
-                   className={`bg-white rounded-xl shadow-sm overflow-hidden border w-full max-w-full transition-all cursor-pointer ${
-                     isCurrent
-                       ? 'border-blue-500 ring-2 ring-blue-500/30'
-                       : 'border-gray-100 hover:border-gray-200'
-                   }`}
                  >
-                  {/* 状态标签 + 序号 + 当前标记 */}
-                  <div className="relative w-full">
-                    <span
-                      className={`absolute top-2 left-2 z-10 px-2 py-0.5 text-xs font-medium rounded ${DECISION_BG_CLASS[product.decision]} ${DECISION_TEXT_CLASS[product.decision]}`}
-                    >
-                      {DECISION_LABEL[product.decision]}
-                    </span>
-                    {isCurrent && (
-                      <span className="absolute top-2 left-1/2 -translate-x-1/2 z-10 px-2 py-0.5 text-xs font-medium bg-blue-500 text-white rounded">
-                        当前
-                      </span>
-                    )}
-               <span className="absolute top-2 right-2 z-10 px-2 py-0.5 text-xs bg-black/50 text-white rounded">
-                       #{getOriginalIndex(product)}
-                     </span>
-
-                    {/* 商品图片 */}
-                    <div className="w-full h-[200px] bg-gray-100 relative overflow-hidden">
-                      {proxySrc && !hasError ? (
-                        <Image
-                          key={imgKey}
-                          src={proxySrc}
-                          alt={product.title}
-                          className="w-full h-full object-cover"
-                          loading="lazy"
-                          onError={() => handleImageError(product.id)}
-                        />
-                      ) : hasError ? (
-                        <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gray-200">
-                          <span className="text-sm text-gray-500">
-                            图片加载失败
-                          </span>
-                           <button
-                             type="button"
-                             onClick={(e) => {
-                               e.stopPropagation();
-                               handleImageRetry(product.id);
-                             }}
-                             className="flex items-center gap-1 px-3 py-1 text-xs text-blue-600 bg-white rounded border border-gray-300 hover:bg-gray-50 active:bg-gray-100"
-                             aria-label="重试加载图片"
-                           >
-                            <RefreshCcw className="w-3 h-3" />
-                            重试
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center text-gray-400 text-sm">
-                          无图片
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* 商品信息 */}
-                  <div className="p-3 space-y-0.5">
-                    <h3 className="text-sm font-medium text-gray-900 line-clamp-2 leading-snug">
-                      {product.title}
-                    </h3>
-                    <p className="text-xs text-gray-500 truncate">
-                      {product.category || '未知类目'}
-                    </p>
-                    <p className="text-xs text-gray-600 truncate">
-                      {product.shopName || '未知店铺'}
-                    </p>
-                    <p className="text-lg font-bold text-red-500">
-                      {formatPrice(product.priceBrl, product.price)}
-                    </p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                   <ProductCard
+                     product={product}
+                     isCurrent={isCurrent}
+                     sortIndex={getOriginalIndex(product)}
+                     onClick={() => handleCardClick(idx)}
+                     onImageLoaded={updateCurrentFromScroll}
+                   />
+                 </div>
+               );
+             })}
+           </div>
         )}
 
         {/* 加载更多哨兵 */}

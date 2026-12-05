@@ -189,6 +189,9 @@ export const batches = pgTable("batches", {
   status: varchar("status", { length: 20 }).notNull().default('processing'),
   deletedAt: customTimestamptz("deleted_at", { precision: 3 }),
   deletedBy: userProfile("deleted_by"),
+  importedCount: integer("imported_count").notNull().default(0),
+  region: varchar("region", { length: 20 }),
+  regionSource: varchar("region_source", { length: 20 }),
   // System field: Creation time (auto-filled, do not modify)
   createdAt: customTimestamptz("_created_at", { precision: 3 }).notNull().default(sql`CURRENT_TIMESTAMP`),
   // System field: Creator (auto-filled, do not modify)

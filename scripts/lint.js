@@ -10,15 +10,28 @@ function getBinName(name) {
   return process.platform === 'win32' ? `${name}.cmd` : name;
 }
 
+function getLinter() {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(cwd, 'package.json'), 'utf8')
+  );
+  // 优先沿用已有 eslint 入口，避免对照脚本意外切换检查器。
+  const script =
+    pkg.scripts?.oxlint && !pkg.scripts?.eslint ? 'oxlint' : 'eslint';
+  const engine = /\boxlint\b/.test(pkg.scripts?.[script] || '')
+    ? 'oxlint'
+    : script;
+  return { script, engine };
+}
+
 function runCommand(command, args) {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     const child = spawn(command, args, {
       cwd,
       stdio: 'inherit',
       shell: false,
     });
 
-    child.on('close', (code) => resolve(code || 0));
+    child.on('close', code => resolve(code || 0));
     child.on('error', () => resolve(1));
   });
 }
@@ -64,7 +77,7 @@ function parseFilesArg(argv) {
   return argv.slice(filesIndex + 1).filter(Boolean);
 }
 
-function isEslintTarget(filePath) {
+function isLintTarget(filePath) {
   return /\.(c|m)?(j|t)sx?$/.test(filePath);
 }
 
@@ -104,19 +117,24 @@ function canRunStylelint() {
 
   if (!pkg.scripts || !pkg.scripts.stylelint) return false;
 
-  return STYLELINT_CONFIG_FILES.some(file => fs.existsSync(path.join(cwd, file)));
+  return STYLELINT_CONFIG_FILES.some(file =>
+    fs.existsSync(path.join(cwd, file))
+  );
 }
 
 async function runDefaultLint() {
+  const { script: lintScript } = getLinter();
   const taskSpecs = [
-    [getBinName('npm'), ['run', 'eslint']],
+    [getBinName('npm'), ['run', lintScript]],
     [getBinName('npm'), ['run', 'type:check']],
   ];
 
   if (canRunStylelint()) {
     taskSpecs.push([getBinName('npm'), ['run', 'stylelint']]);
   } else {
-    console.warn('[lint] Skip stylelint: missing scripts.stylelint or stylelint config');
+    console.warn(
+      '[lint] Skip stylelint: missing scripts.stylelint or stylelint config'
+    );
   }
 
   process.exit(await runTasksSerially(taskSpecs));
@@ -124,7 +142,7 @@ async function runDefaultLint() {
 
 async function runSelectiveLint(inputFiles) {
   const normalizedFiles = Array.from(
-    new Set(inputFiles.map(normalizeProjectFile).filter(Boolean)),
+    new Set(inputFiles.map(normalizeProjectFile).filter(Boolean))
   );
 
   if (normalizedFiles.length === 0) {
@@ -132,7 +150,7 @@ async function runSelectiveLint(inputFiles) {
     process.exit(0);
   }
 
-  const eslintFiles = normalizedFiles.filter(isEslintTarget);
+  const lintFiles = normalizedFiles.filter(isLintTarget);
   const stylelintFiles = normalizedFiles.filter(isStylelintTarget);
   const typeCheckFiles = normalizedFiles.filter(isTypeCheckTarget);
 
@@ -152,14 +170,20 @@ async function runSelectiveLint(inputFiles) {
 
   const taskSpecs = [];
 
-  if (eslintFiles.length > 0) {
-    taskSpecs.push([getBinName('npx'), ['eslint', '--quiet', ...eslintFiles]]);
+  if (lintFiles.length > 0) {
+    const { engine: lintEngine } = getLinter();
+    taskSpecs.push([getBinName('npx'), [lintEngine, '--quiet', ...lintFiles]]);
   }
 
   if (stylelintFiles.length > 0 && !canRunStylelint()) {
-    console.warn('[lint] Skip stylelint: missing scripts.stylelint or stylelint config');
+    console.warn(
+      '[lint] Skip stylelint: missing scripts.stylelint or stylelint config'
+    );
   } else if (stylelintFiles.length > 0) {
-    taskSpecs.push([getBinName('npx'), ['stylelint', '--quiet', ...stylelintFiles]]);
+    taskSpecs.push([
+      getBinName('npx'),
+      ['stylelint', '--quiet', ...stylelintFiles],
+    ]);
   }
 
   if (clientTypeFiles.length > 0) {
@@ -193,7 +217,7 @@ async function main() {
   await runSelectiveLint(files);
 }
 
-main().catch((error) => {
+main().catch(error => {
   const message = error instanceof Error ? error.message : String(error);
   console.error(`[lint] Failed to run lint: ${message}`);
   process.exit(1);

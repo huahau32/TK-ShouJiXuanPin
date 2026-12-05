@@ -10,6 +10,7 @@ import {
   Package,
   Loader2,
   Trash2,
+  Pencil,
 } from 'lucide-react';
 import { logger } from '@lark-apaas/client-toolkit/logger';
 import { toast } from 'sonner';
@@ -26,10 +27,66 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@client/src/components/ui/dialog';
-import type { BatchInfo } from '@shared/api.interface';
+import { Input } from '@client/src/components/ui/input';
+import type { BatchInfo, BatchRegion } from '@shared/api.interface';
+import { getBatchRegionLabel } from '@shared/api.interface';
+import BatchRegionTag from '@client/src/components/selection/BatchRegionTag';
 
 dayjs.extend(relativeTime);
 dayjs.locale('zh-cn');
+
+interface ImportProgressViewProps {
+  batchId: string;
+  batches: BatchInfo[];
+}
+
+function ImportProgressView({ batchId, batches }: ImportProgressViewProps) {
+  const batch = batches.find((b) => b.id === batchId);
+  const status = batch?.status ?? 'processing';
+  const total = batch?.totalCount ?? 0;
+  const imported = batch?.importedCount ?? 0;
+
+  const statusText = (() => {
+    if (status === 'processing') {
+      return total > 0
+        ? `正在导入... ${imported}/${total}`
+        : '正在解析表格...';
+    }
+    if (status === 'ready') return '导入完成';
+    if (status === 'failed') return '导入失败';
+    return '处理中...';
+  })();
+
+  const percent = (() => {
+    if (status === 'processing' && total > 0) {
+      return Math.round((imported / total) * 100);
+    }
+    if (status === 'ready') return 100;
+    if (status === 'failed') return 0;
+    return 5;
+  })();
+
+  return (
+    <div className="flex flex-col items-center gap-3 py-2 w-full max-w-sm mx-auto">
+      <Loader2 className="h-12 w-12 animate-spin text-primary" />
+      <p className="text-base font-medium text-foreground">
+        {statusText}
+      </p>
+      <div className="w-full">
+        <Progress value={percent} className="h-2" />
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {status === 'ready'
+          ? '导入完成，正在跳转...'
+          : status === 'failed'
+          ? '导入失败，请检查文件格式后重试'
+          : total > 0
+          ? `${percent}% · 请稍候`
+          : '正在解析，请稍候'}
+      </p>
+    </div>
+  );
+}
 
 const HomePage = () => {
   const navigate = useNavigate();
@@ -37,9 +94,13 @@ const HomePage = () => {
   const [batches, setBatches] = useState<BatchInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [importingBatchId, setImportingBatchId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [deleteBatchId, setDeleteBatchId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [renameBatchId, setRenameBatchId] = useState<string | null>(null);
+  const [renameBatchName, setRenameBatchName] = useState('');
+  const [renaming, setRenaming] = useState(false);
 
   const loadBatches = useCallback(async () => {
     setLoading(true);
@@ -67,17 +128,18 @@ const HomePage = () => {
       setUploading(true);
       try {
         const res = await selection.uploadBatch(file);
-        toast.success(`上传成功，共 ${res.totalCount} 个商品`);
+        toast.success('文件已上传，正在导入...');
+        setImportingBatchId(res.batchId);
         void loadBatches();
-        navigate(`/selection/${res.batchId}`);
       } catch (error) {
         logger.error('上传失败', error);
-        toast.error('上传失败，请重试');
-      } finally {
+        const err = error as { response?: { data?: { error?: { message?: string } } } };
+        const detail = err.response?.data?.error?.message;
+        toast.error(detail ? `上传失败：${detail}` : '上传失败，请检查文件后重试');
         setUploading(false);
       }
     },
-    [loadBatches, navigate],
+    [loadBatches],
   );
 
   const handleFileChange = useCallback(
@@ -109,6 +171,51 @@ const HomePage = () => {
     setDragOver(false);
   }, []);
 
+  useEffect(() => {
+    if (!importingBatchId) return;
+    let stopped = false;
+
+    const poll = async () => {
+      try {
+        const res = await selection.getBatches();
+        setBatches(res.items);
+        const batch = res.items.find((b) => b.id === importingBatchId);
+        if (!batch) {
+          stopped = true;
+          setImportingBatchId(null);
+          setUploading(false);
+          return;
+        }
+        if (batch.status === 'ready') {
+          stopped = true;
+          setImportingBatchId(null);
+          setUploading(false);
+          toast.success(`导入完成，共 ${batch.importedCount} 个商品`);
+          navigate(`/selection/${batch.id}`);
+          return;
+        }
+        if (batch.status === 'failed') {
+          stopped = true;
+          setImportingBatchId(null);
+          setUploading(false);
+          toast.error('导入失败，请检查文件格式后重试');
+          return;
+        }
+      } catch (error) {
+        logger.error('轮询导入进度失败', error);
+      }
+      if (!stopped) {
+        setTimeout(poll, 500);
+      }
+    };
+
+    setTimeout(poll, 300);
+    return () => {
+      stopped = true;
+    };
+  }, [importingBatchId, navigate]);
+
+
   const getProgress = (batch: BatchInfo): number => {
     if (batch.totalCount === 0) return 0;
     const processed =
@@ -138,6 +245,35 @@ const HomePage = () => {
       setDeleting(false);
     }
   }, [deleteBatchId, loadBatches]);
+
+  const handleOpenRename = useCallback(
+    (batch: BatchInfo) => {
+      setRenameBatchId(batch.id);
+      setRenameBatchName(batch.fileName);
+    },
+    [],
+  );
+
+  const handleRenameConfirm = useCallback(async () => {
+    if (!renameBatchId) return;
+    const trimmed = renameBatchName.trim();
+    if (!trimmed) {
+      toast.error('批次名称不能为空');
+      return;
+    }
+    setRenaming(true);
+    try {
+      await selection.renameBatch(renameBatchId, trimmed);
+      toast.success('重命名成功');
+      setRenameBatchId(null);
+      void loadBatches();
+    } catch (error) {
+      logger.error('重命名批次失败', error);
+      toast.error('重命名失败，请重试');
+    } finally {
+      setRenaming(false);
+    }
+  }, [renameBatchId, renameBatchName, loadBatches]);
 
   return (
     <div className="min-h-screen bg-background">
@@ -179,14 +315,13 @@ const HomePage = () => {
             onChange={handleFileChange}
             disabled={uploading}
           />
-          {uploading ? (
+          {uploading && importingBatchId ? (
+            <ImportProgressView batchId={importingBatchId} batches={batches} />
+          ) : uploading ? (
             <div className="flex flex-col items-center gap-3 py-2">
               <Loader2 className="h-12 w-12 animate-spin text-primary" />
               <p className="text-base font-medium text-foreground">
-                正在上传解析中...
-              </p>
-              <p className="text-sm text-muted-foreground">
-                请稍候，文件较大时可能需要一些时间
+                正在上传...
               </p>
             </div>
           ) : (
@@ -232,20 +367,36 @@ const HomePage = () => {
                 return (
                   <Card
                     key={batch.id}
-                    className="cursor-pointer p-4 transition-all hover:shadow-md active-elevate"
-                    onClick={() => navigate(`/selection/${batch.id}`)}
-                    role="link"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') navigate(`/selection/${batch.id}`);
+                    className={`p-4 transition-all ${
+                      batch.status === 'ready'
+                        ? 'cursor-pointer hover:shadow-md active-elevate'
+                        : 'cursor-default opacity-90'
+                    }`}
+                    onClick={() => {
+                      if (batch.status === 'ready') {
+                        navigate(`/selection/${batch.id}`);
+                      }
                     }}
-                    aria-label={`打开批次 ${batch.fileName}`}
+                    role={batch.status === 'ready' ? 'link' : 'article'}
+                    tabIndex={batch.status === 'ready' ? 0 : -1}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && batch.status === 'ready') {
+                        navigate(`/selection/${batch.id}`);
+                      }
+                    }}
+                    aria-label={`${batch.fileName}（${getBatchRegionLabel(batch.region)}）${batch.status === 'ready' ? '' : batch.status === 'failed' ? '（导入失败）' : '（导入中）'}`}
                   >
                     <div className="flex items-start justify-between gap-3">
                        <div className="min-w-0 flex-1">
-                         <h3 className="truncate text-base font-semibold text-foreground">
-                           {batch.fileName}
-                         </h3>
+                         <div className="flex items-center gap-1.5 min-w-0">
+                           <h3 className="truncate text-base font-semibold text-foreground">
+                             {batch.fileName}
+                           </h3>
+                           <BatchRegionTag
+                             region={batch.region ?? null}
+                             regionSource={batch.regionSource ?? null}
+                           />
+                         </div>
                          <div className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
                            <Clock className="h-3 w-3" />
                            <span>
@@ -256,6 +407,19 @@ const HomePage = () => {
                            <span>{batch.totalCount} 个商品</span>
                          </div>
                        </div>
+                       <Button
+                         variant="ghost"
+                         size="sm"
+                         className="text-muted-foreground hover:text-foreground hover:bg-muted shrink-0"
+                         onClick={(e) => {
+                           e.stopPropagation();
+                           handleOpenRename(batch);
+                         }}
+                         aria-label={`重命名批次 ${batch.fileName}`}
+                       >
+                         <Pencil className="h-3.5 w-3.5" />
+                         重命名
+                       </Button>
                        <Button
                          variant="ghost"
                          size="sm"
@@ -272,15 +436,39 @@ const HomePage = () => {
                      </div>
 
                     <div className="mt-3">
-                      <div className="mb-1.5 flex items-center justify-between text-xs">
-                        <span className="text-muted-foreground">
-                          已处理 {processed} / {batch.totalCount}
-                        </span>
-                        <span className="font-medium text-primary">
-                          {progress}%
-                        </span>
-                      </div>
-                      <Progress value={progress} className="h-1.5" />
+                      {batch.status === 'processing' ? (
+                        <>
+                          <div className="mb-1.5 flex items-center justify-between text-xs">
+                            <span className="text-muted-foreground flex items-center gap-1">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              正在导入 {batch.importedCount}/{batch.totalCount || '...'}
+                            </span>
+                            <span className="font-medium text-primary">
+                              {batch.totalCount > 0 ? Math.round((batch.importedCount / batch.totalCount) * 100) : 0}%
+                            </span>
+                          </div>
+                          <Progress
+                            value={batch.totalCount > 0 ? (batch.importedCount / batch.totalCount) * 100 : 5}
+                            className="h-1.5"
+                          />
+                        </>
+                      ) : batch.status === 'failed' ? (
+                        <div className="text-xs text-destructive">
+                          导入失败
+                        </div>
+                      ) : (
+                        <>
+                          <div className="mb-1.5 flex items-center justify-between text-xs">
+                            <span className="text-muted-foreground">
+                              已处理 {processed} / {batch.totalCount}
+                            </span>
+                            <span className="font-medium text-primary">
+                              {progress}%
+                            </span>
+                          </div>
+                          <Progress value={progress} className="h-1.5" />
+                        </>
+                      )}
                     </div>
 
                     <div className="mt-3 flex flex-wrap gap-2">
@@ -333,6 +521,48 @@ const HomePage = () => {
               >
                 {deleting && <Loader2 className="h-4 w-4 animate-spin" />}
                 确认删除
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* 重命名对话框 */}
+        <Dialog
+          open={renameBatchId !== null}
+          onOpenChange={(open) => {
+            if (!open && !renaming) setRenameBatchId(null);
+          }}
+        >
+          <DialogContent showCloseButton={false}>
+            <DialogHeader>
+              <DialogTitle>重命名批次</DialogTitle>
+              <DialogDescription>
+                修改批次显示名称，不影响商品数据和进度。
+              </DialogDescription>
+            </DialogHeader>
+            <div className="py-2">
+              <Input
+                value={renameBatchName}
+                onChange={(e) => setRenameBatchName(e.target.value)}
+                placeholder="请输入新的批次名称"
+                maxLength={100}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleRenameConfirm();
+                }}
+                autoFocus
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                variant="secondary"
+                onClick={() => setRenameBatchId(null)}
+                disabled={renaming}
+              >
+                取消
+              </Button>
+              <Button onClick={handleRenameConfirm} disabled={renaming}>
+                {renaming && <Loader2 className="h-4 w-4 animate-spin" />}
+                确定
               </Button>
             </DialogFooter>
           </DialogContent>
